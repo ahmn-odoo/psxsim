@@ -1,0 +1,10 @@
+id,name,model_id:id,group_id:id,perm_read,perm_write,perm_create,perm_unlink
+access_psx_sim_gh_repo_admin,psx.sim.gh.repo admin,model_psx_sim_gh_repo,runbot.group_runbot_admin,1,1,1,1
+access_psx_sim_gh_pr_admin,psx.sim.gh.pr admin,model_psx_sim_gh_pr,runbot.group_runbot_admin,1,1,1,1
+access_psx_sim_gh_status_admin,psx.sim.gh.status admin,model_psx_sim_gh_status,runbot.group_runbot_admin,1,1,1,1
+access_psx_sim_gh_comment_admin,psx.sim.gh.comment admin,model_psx_sim_gh_comment,runbot.group_runbot_admin,1,1,1,1
+access_psx_sim_gh_event_admin,psx.sim.gh.event admin,model_psx_sim_gh_event,runbot.group_runbot_admin,1,1,1,1
+access_psx_sim_gh_repo_user,psx.sim.gh.repo user,model_psx_sim_gh_repo,base.group_user,1,0,0,0
+access_psx_sim_gh_pr_user,psx.sim.gh.pr user,model_psx_sim_gh_pr,base.group_user,1,0,0,0
+access_psx_sim_gh_status_user,psx.sim.gh.status user,model_psx_sim_gh_status,base.group_user,1,0,0,0
+access_psx_sim_gh_event_user,psx.sim.gh.event user,model_psx_sim_gh_event,base.group_user,1,0,0,0

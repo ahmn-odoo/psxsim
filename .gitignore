@@ -1,0 +1,8 @@
+# runtime data, snapshots, generated config
+var/
+psxsim.conf
+# the psxrunbot export contains real client names (and, in the version received, secrets): never commit it
+psxrunbot_config*.json
+__pycache__/
+*.pyc
+*.env

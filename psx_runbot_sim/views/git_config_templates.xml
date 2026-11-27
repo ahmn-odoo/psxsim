@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <!-- SIM PATCH (edge, data only): redirect git@github.com: and https://github.com/ to the
+         simulated GitHub bare repositories. Same mechanism as psxrunbot's own
+         "psx: git_config base branches only" view. -->
+    <template id="git_config_sim_github" inherit_id="runbot.git_config" name="psx sim: git_config simulated GitHub" priority="100">
+        <xpath expr="//t[@t-foreach='repo.remote_ids']" position="after"><t t-out="repo._psx_sim_git_url_rewrite()"/></xpath>
+    </template>
+</odoo>

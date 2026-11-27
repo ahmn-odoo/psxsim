@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <data noupdate="1">
+        <record id="param_status_delay" model="ir.config_parameter">
+            <field name="key">psx_sim.status_delay</field>
+            <field name="value">3</field>
+        </record>
+        <record id="param_step_seconds" model="ir.config_parameter">
+            <field name="key">psx_sim.step_seconds</field>
+            <field name="value">6</field>
+        </record>
+        <record id="param_process_delay" model="ir.config_parameter">
+            <field name="key">psx_sim.process_delay</field>
+            <field name="value">10</field>
+        </record>
+    </data>
+    <!-- each install/upgrade: databases and snapshots seeded by older code get the current seed fixes -->
+    <function model="psx.sim.seed" name="_upgrade_seeded_db"/>
+</odoo>

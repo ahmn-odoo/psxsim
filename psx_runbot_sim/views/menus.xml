@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <menuitem id="menu_psx_sim_root" name="psxrunbot simulator" sequence="5" groups="runbot.group_runbot_admin"/>
+    <record id="action_psx_sim_trainer" model="ir.actions.act_url">
+        <field name="name">Trainer console</field>
+        <field name="url">/sim/trainer</field>
+        <field name="target">self</field>
+    </record>
+    <menuitem id="menu_psx_sim_dashboard" parent="menu_psx_sim_root" name="Trainer console" action="action_psx_sim_trainer" sequence="1"/>
+    <menuitem id="menu_psx_sim_github" parent="menu_psx_sim_root" name="Simulated GitHub" sequence="10"/>
+    <menuitem id="menu_psx_sim_gh_repo" parent="menu_psx_sim_github" action="action_psx_sim_gh_repo" sequence="1"/>
+    <menuitem id="menu_psx_sim_gh_pr" parent="menu_psx_sim_github" action="action_psx_sim_gh_pr" sequence="2"/>
+    <menuitem id="menu_psx_sim_gh_event" parent="menu_psx_sim_github" action="action_psx_sim_gh_event" sequence="3"/>
+    <menuitem id="menu_psx_sim_gh_status" parent="menu_psx_sim_github" action="action_psx_sim_gh_status" sequence="4"/>
+</odoo>

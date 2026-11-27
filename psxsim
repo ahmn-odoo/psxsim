@@ -1,0 +1,835 @@
+#!/usr/bin/env python3
+"""psxsim: run the local psxrunbot simulator.
+
+  psxsim init [--export psxrunbot_config.json] [--client dunewave] [--force]
+  psxsim run                      start everything and stay in the foreground (Ctrl-C stops)
+  psxsim start | stop | restart | status
+  psxsim prepare [PART ...]       build the prepared state of each training part (part1..part7)
+  psxsim goto NAME                restore a prepared state or snapshot (part3, seed, ...) and restart
+  psxsim snapshot [NAME]          save the current state (default: seed)
+  psxsim reset [NAME]             same as goto (default: seed)
+  psxsim dryrun [PART ...] [--passes ABO]  play the parts with their scenario checks and times (part2..part7)
+  psxsim gallery [PART ...] [--optional] [--build-only] [--combined]  static HTML gallery: var/gallery/partN.html and gallery.html
+  psxsim storyboard               print the training storyboard as markdown
+  psxsim diff EXPORT.json         what loading this export would change (nothing is changed)
+  psxsim load EXPORT.json         load an export over the current configuration
+  psxsim drift                    local config changes since the export was loaded
+  psxsim whatif --project P [--bundle new_dev|base|NAME] [--draft] [--modules M] [--mode light|force|disabled]
+  psxsim refs REPO                which refs a runbot repo fetches with the current git_config view
+  psxsim shell                    odoo shell on the simulator database
+  psxsim exec FILE.py             run a python file in the odoo shell (env available)
+  psxsim logs [web|leader|builder]
+  psxsim test [--unit]            unit tests + end-to-end acceptance checks (resets to the seed snapshot first)
+
+Processes are the stock ones: odoo-bin (web), runbot_builder/leader.py and
+runbot_builder/builder.py. Settings can be overridden with environment
+variables (PSXSIM_ODOO, PSXSIM_PYTHON, PSXSIM_RUNBOT, PSXSIM_DB, PSXSIM_PORT).
+"""
+import argparse
+import hashlib
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+import textwrap
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ODOO = os.environ.get('PSXSIM_ODOO', '/home/odoo/odoo-dev/odoo-19.0')
+PYTHON = os.environ.get('PSXSIM_PYTHON', '/home/odoo/odoo-dev/venv-19.0/bin/python')
+RUNBOT = os.environ.get('PSXSIM_RUNBOT', os.path.join(os.path.dirname(HERE), 'runbot'))
+DB = os.environ.get('PSXSIM_DB', 'psxsim')
+PORT = int(os.environ.get('PSXSIM_PORT', '8099'))
+HOST_NAME = f'localhost:{PORT}'  # builder host name: build log links are http://<host>/runbot/static/...
+LEADER_HOST_NAME = 'runbot-leader.sim'  # separate host, as on psxrunbot (leader/assigner without slots)
+VAR = os.path.join(HERE, 'var')
+ROOT = os.path.join(VAR, DB)
+RUN = os.path.join(ROOT, 'run')
+LOG = os.path.join(ROOT, 'log')
+SNAPSHOTS = os.path.join(VAR, 'snapshots', DB)
+PARTS = ['part1', 'part2', 'part3', 'part4', 'part5', 'part6', 'part7']  # part0 has no prepared state
+DEMO_PARTS = PARTS[1:]  # part1 has no demo: its state is kept for screenshots, the dry run skips it
+CONF = os.path.join(HERE, 'psxsim.conf')
+RUNBOT_STATIC = os.path.join(RUNBOT, 'runbot', 'static')
+STATIC_DIRS = ['build', 'repo', 'sources', 'nginx', 'docker']
+ROOT_DIRS = ['github', 'work', 'fakedb', 'flaky', 'containers']
+ADDONS = [os.path.join(ODOO, 'addons'), os.path.join(ODOO, 'odoo', 'addons'), RUNBOT, HERE]
+PROCESSES = ['web', 'leader', 'builder']
+ADDON = os.path.join(HERE, 'psx_runbot_sim')
+
+
+def env():
+    e = dict(os.environ)
+    # Odoo's server reload (odoo/service/server.py::_reexec, run on SIGHUP or when a request
+    # thread passes limit_time_real) re-executes itself with argv[0] = 'python'. Python then
+    # finds its prefix through the first 'python' on PATH: with pyenv first, the venv's
+    # site-packages (matplotlib, needed by runbot) are lost and every request fails.
+    venv_bin = os.path.dirname(PYTHON)
+    e['PATH'] = os.pathsep.join([venv_bin] + [p for p in e.get('PATH', '').split(os.pathsep) if p and p != venv_bin])
+    # runbot hosts run git with diff.noprefix: commit.py::Commit._export pipes `git diff` into
+    # `patch -p0` (simulated autorebase), and psxrunbot's check_security step only maps a diff path to
+    # its rule set when the path has no "b/" prefix. Without it, autorebase exports land under b/ and
+    # ci/security can never report a finding. Only for the processes psxsim starts (git >= 2.31).
+    e.update({'GIT_CONFIG_COUNT': '1', 'GIT_CONFIG_KEY_0': 'diff.noprefix', 'GIT_CONFIG_VALUE_0': 'true'})
+    e.update({
+        'PSX_SIM_ROOT': ROOT,
+        'GIT_ALLOW_PROTOCOL': 'file',
+        'GIT_TERMINAL_PROMPT': '0',
+        'MPLCONFIGDIR': os.path.join(VAR, 'mpl'),
+        'PYTHONWARNINGS': 'ignore::DeprecationWarning',
+    })
+    return e
+
+
+def write_conf():
+    os.makedirs(LOG, exist_ok=True)
+    os.makedirs(RUN, exist_ok=True)
+    with open(CONF, 'w') as f:
+        f.write(textwrap.dedent(f'''\
+            [options]
+            ; generated by psxsim, edit psxsim instead
+            addons_path = {",".join(ADDONS)}
+            db_name = {DB}
+            dbfilter = ^{DB}$
+            list_db = False
+            http_port = {PORT}
+            http_interface = 127.0.0.1
+            data_dir = {os.path.join(VAR, 'odoo-data')}
+            max_cron_threads = 1
+            '''))
+
+
+def odoo_cmd(*args):
+    if args and args[0] == 'shell':  # odoo-bin subcommands come first
+        return [PYTHON, os.path.join(ODOO, 'odoo-bin'), 'shell', '-c', CONF, *args[1:]]
+    return [PYTHON, os.path.join(ODOO, 'odoo-bin'), '-c', CONF, *args]
+
+
+def builder_cmd(script):
+    return [PYTHON, os.path.join(RUNBOT, 'runbot_builder', f'{script}.py'),
+            '--odoo-path', ODOO, '-d', DB, '--addons-path', ','.join(ADDONS),
+            '--forced-host-name', LEADER_HOST_NAME if script == 'leader' else HOST_NAME, '--logfile', os.path.join(LOG, f'{script}.log')]
+
+
+def run(cmd, **kw):
+    print('+', ' '.join(cmd[:6]), '...' if len(cmd) > 6 else '')
+    return subprocess.run(cmd, env=env(), **kw)
+
+
+def shell(code, check=True):
+    proc = subprocess.run(odoo_cmd('shell', '-d', DB, '--no-http', '--log-level=warn'), input=code, text=True,
+                          env=env(), capture_output=True)
+    out = proc.stdout
+    if proc.returncode or 'Traceback' in proc.stderr:
+        sys.stderr.write(proc.stderr[-6000:])
+    if check and proc.returncode:
+        sys.exit(f'odoo shell failed ({proc.returncode})')
+    return out
+
+
+def db_exists(name):
+    out = subprocess.run(['psql', '-lqtA'], capture_output=True, text=True).stdout
+    return any(line.split('|')[0] == name for line in out.splitlines())
+
+
+def pid_of(name):
+    path = os.path.join(RUN, f'{name}.pid')
+    if not os.path.exists(path):
+        return None
+    pid = int(open(path).read().strip() or 0)
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        os.remove(path)
+        return None
+    return pid
+
+
+def run_token(new=False):
+    path = os.path.join(RUN, 'token')
+    if new or not os.path.exists(path):
+        import uuid
+        os.makedirs(RUN, exist_ok=True)
+        with open(path, 'w') as f:
+            f.write(uuid.uuid4().hex)
+    return open(path).read().strip()
+
+
+def start(names=PROCESSES, keep_token=False):
+    write_conf()
+    # new process generation when nothing runs: older strays exit by themselves.
+    # Restarts by the supervisor, reset and snapshot keep the current generation.
+    token = run_token(new=not keep_token and not any(pid_of(n) for n in PROCESSES))
+    os.environ['PSXSIM_RUN_TOKEN'] = token
+    for name in names:
+        if pid_of(name):
+            print(f'{name}: already running (pid {pid_of(name)})')
+            continue
+        cmd = odoo_cmd('--logfile', os.path.join(LOG, 'web.log')) if name == 'web' else builder_cmd(name)
+        out = open(os.path.join(LOG, f'{name}.out'), 'a')
+        proc = subprocess.Popen(cmd, env=env(), stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                start_new_session=True, cwd=HERE)
+        with open(os.path.join(RUN, f'{name}.pid'), 'w') as f:
+            f.write(str(proc.pid))
+        print(f'{name}: started (pid {proc.pid})')
+    if 'web' in names:
+        for _i in range(60):
+            if subprocess.run(['curl', '-s', '-o', '/dev/null', f'http://127.0.0.1:{PORT}/web/login'], capture_output=True).returncode == 0:
+                print(f'web: http://localhost:{PORT}/runbot  (trainer console: http://localhost:{PORT}/sim/trainer)')
+                break
+            time.sleep(1)
+
+
+def stop(names=PROCESSES):
+    for name in reversed(names):
+        pid = pid_of(name)
+        if not pid:
+            continue
+        os.killpg(pid, signal.SIGTERM)
+        for _i in range(40):
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                break
+            time.sleep(0.25)
+        else:
+            os.killpg(pid, signal.SIGKILL)
+        os.remove(os.path.join(RUN, f'{name}.pid'))
+        print(f'{name}: stopped')
+    # simulated containers are detached processes: stop them too
+    containers = os.path.join(ROOT, 'containers')
+    if os.path.isdir(containers):
+        for fn in os.listdir(containers):
+            if fn.endswith('.json') and not fn.endswith(('.state.json', '.spec.json')):
+                try:
+                    import json
+                    pid = json.load(open(os.path.join(containers, fn)))['pid']
+                    os.killpg(pid, signal.SIGTERM)
+                except (OSError, ValueError, KeyError):
+                    pass
+
+
+def run_tests(unit_only=False):
+    """Unit tests (simulated container, Odoo tests) then the end-to-end acceptance checks on the seed state."""
+    ok = True
+    print('== unit tests: simulated container')
+    ok &= run([PYTHON, os.path.join(HERE, 'psx_runbot_sim', 'tools', 'test_sim_container.py')]).returncode == 0
+    was_running = [n for n in PROCESSES if pid_of(n)]
+    stop()
+    print('== Odoo tests (tag psx_sim)')
+    log = os.path.join(LOG, 'odoo-tests.log')
+    open(log, 'w').close()
+    run(odoo_cmd('-d', DB, '-u', 'psx_runbot_sim', '--test-tags', 'psx_sim', '--stop-after-init', '--logfile', log, '--http-port', str(PORT + 1)))
+    summary = [l for l in open(log) if 'tests when loading database' in l]
+    print(summary[-1].strip() if summary else 'no test summary found')
+    ok &= bool(summary) and ' 0 failed, 0 error(s)' in summary[-1]
+    if unit_only:
+        if was_running:
+            start(was_running, keep_token=True)
+        print('UNIT TESTS PASSED' if ok else 'SOME TESTS FAILED')
+        return 0 if ok else 1
+    print('== end-to-end acceptance checks (reset to seed, simulated steps of 3 s)')
+    reset('seed')
+    shell("env['ir.config_parameter'].set_param('psx_sim.step_seconds', '3'); env.cr.commit()")
+    start()
+    out = shell(open(os.path.join(HERE, 'psx_runbot_sim', 'tools', 'scripts', 'acceptance.py')).read(), check=False)
+    print(out)
+    stop()
+    ok &= 'ACCEPTANCE RESULT' in out and all(' FAIL ' not in l for l in out.splitlines())
+    reset('seed')
+    if was_running:
+        start(was_running, keep_token=True)
+    print('ALL TESTS PASSED' if ok else 'SOME TESTS FAILED')
+    return 0 if ok else 1
+
+
+def run_foreground():
+    """Start the processes and supervise them until Ctrl-C / SIGTERM."""
+    stop_requested = []
+
+    def handler(signum, frame):
+        stop_requested.append(signum)
+
+    signal.signal(signal.SIGINT, handler)
+    signal.signal(signal.SIGTERM, handler)
+    start()
+    my_token = os.environ['PSXSIM_RUN_TOKEN']
+    print('running; Ctrl-C to stop', flush=True)
+    while not stop_requested:
+        if not os.path.exists(maintenance.path) and run_token() != my_token:
+            # a newer `psxsim start/run` took over: leave its processes alone
+            print('a newer psxsim start took over; this supervisor exits', flush=True)
+            return
+        for name in PROCESSES:
+            if os.path.exists(maintenance.path):
+                break
+            if not pid_of(name) and not stop_requested:
+                print(f'{name}: exited, restarting', flush=True)
+                start([name], keep_token=True)
+        time.sleep(2)
+    stop()
+
+
+def status():
+    for name in PROCESSES:
+        pid = pid_of(name)
+        print(f'{name:8} {"running pid " + str(pid) if pid else "stopped"}')
+    print(f'db       {DB} ({"exists" if db_exists(DB) else "missing"}), url http://localhost:{PORT}/runbot')
+    print(f'snapshots {", ".join(snapshots()) or "-"}')
+
+
+def wipe_files():
+    for d in ROOT_DIRS:
+        shutil.rmtree(os.path.join(ROOT, d), ignore_errors=True)
+    for d in STATIC_DIRS:
+        shutil.rmtree(os.path.join(RUNBOT_STATIC, d), ignore_errors=True)
+    shutil.rmtree(os.path.join(VAR, 'odoo-data', 'filestore', DB), ignore_errors=True)
+
+
+class maintenance:
+    """Lock telling the `psxsim run` supervisor not to restart processes."""
+    path = os.path.join(RUN, 'maintenance')
+
+    def __enter__(self):
+        os.makedirs(RUN, exist_ok=True)
+        open(self.path, 'w').close()
+
+    def __exit__(self, *exc):
+        if os.path.exists(self.path):
+            os.remove(self.path)
+
+
+def _migrate_snapshots():
+    """Snapshots used to live in var/snapshots/ for every database."""
+    legacy = os.path.join(VAR, 'snapshots')
+    if not os.path.isdir(legacy):
+        return
+    for f in os.listdir(legacy):
+        if f.endswith('.tar.gz') and db_exists(f'{DB}__snap_{f[:-7]}') and not os.path.exists(os.path.join(SNAPSHOTS, f)):
+            os.makedirs(SNAPSHOTS, exist_ok=True)
+            shutil.move(os.path.join(legacy, f), os.path.join(SNAPSHOTS, f))
+
+
+def addon_fingerprint():
+    """Hash of the addon files stored in the database (models, views, data,
+    access rules): a snapshot taken with other files needs an upgrade."""
+    digest = hashlib.sha1()
+    for sub in ('__manifest__.py', 'models', 'views', 'security', 'data'):
+        base = os.path.join(ADDON, sub)
+        paths = [base] if os.path.isfile(base) else sorted(
+            os.path.join(d, f) for d, _, files in os.walk(base) for f in files if f.endswith(('.py', '.xml', '.csv')))
+        for path in paths:
+            digest.update(os.path.relpath(path, ADDON).encode())
+            with open(path, 'rb') as f:
+                digest.update(f.read())
+    return digest.hexdigest()
+
+
+def snapshots():
+    _migrate_snapshots()
+    return sorted(f[:-7] for f in os.listdir(SNAPSHOTS) if f.endswith('.tar.gz')) if os.path.isdir(SNAPSHOTS) else []
+
+
+def snapshot(name):
+    with maintenance():
+        _snapshot(name)
+
+
+def _snapshot(name):
+    running = [n for n in PROCESSES if pid_of(n)]
+    stop()
+    os.makedirs(SNAPSHOTS, exist_ok=True)
+    snap_db = f'{DB}__snap_{name}'
+    if db_exists(snap_db):
+        run(['dropdb', snap_db], check=True)
+    run(['createdb', '-T', DB, snap_db], check=True)
+    path = os.path.join(SNAPSHOTS, f'{name}.tar.gz')
+    with tarfile.open(path, 'w:gz') as tar:
+        for d in ROOT_DIRS:
+            p = os.path.join(ROOT, d)
+            if os.path.exists(p) and d != 'containers':
+                tar.add(p, arcname=f'root/{d}')
+        for d in STATIC_DIRS:
+            p = os.path.join(RUNBOT_STATIC, d)
+            if os.path.exists(p):
+                tar.add(p, arcname=f'static/{d}')
+        fs = os.path.join(VAR, 'odoo-data', 'filestore', DB)
+        if os.path.exists(fs):
+            tar.add(fs, arcname='filestore')
+    with open(os.path.join(SNAPSHOTS, f'{name}.addon'), 'w') as f:
+        f.write(addon_fingerprint())
+    print(f'snapshot {name}: database {snap_db} + {path}')
+    if running:
+        start(running, keep_token=True)
+
+
+def reset(name):
+    with maintenance():
+        _reset(name)
+
+
+# trainer state that must not survive a restore: stage holds, step mode, pending follow-ups
+CLEAR_SQL = """
+UPDATE ir_config_parameter SET value = '' WHERE key IN
+    ('psx_sim.hold', 'psx_sim.step_mode', 'psx_sim.released', 'psx_sim.done_steps', 'psx_sim.force_base_after_fetch', 'psx_sim.decommission_pending', 'psx_sim.push_after_batch', 'psx_sim.force_after_base');
+UPDATE runbot_host SET paused = false;
+"""
+
+
+def _reset(name):
+    _migrate_snapshots()
+    running = [n for n in PROCESSES if pid_of(n)]
+    snap_db = f'{DB}__snap_{name}'
+    path = os.path.join(SNAPSHOTS, f'{name}.tar.gz')
+    if not db_exists(snap_db) or not os.path.exists(path):
+        sys.exit(f'snapshot {name} not found')
+    t0 = time.time()
+    stop()
+    if db_exists(DB):
+        run(['dropdb', '--force', DB], check=True)
+    run(['createdb', '-T', snap_db, DB], check=True)
+    subprocess.run(['psql', '-q', '-d', DB, '-c', CLEAR_SQL], check=True, capture_output=True)
+    wipe_files()
+    with tarfile.open(path) as tar:
+        for member in tar.getmembers():
+            top, _, rest = member.name.partition('/')
+            if top == 'root':
+                member.name = rest
+                tar.extract(member, ROOT, filter='fully_trusted')
+            elif top == 'static':
+                member.name = rest
+                tar.extract(member, RUNBOT_STATIC, filter='fully_trusted')
+            elif top == 'filestore':
+                member.name = rest
+                tar.extract(member, os.path.join(VAR, 'odoo-data', 'filestore', DB), filter='fully_trusted')
+    stamp = os.path.join(SNAPSHOTS, f'{name}.addon')
+    taken_with = open(stamp).read().strip() if os.path.exists(stamp) else None
+    if taken_with != addon_fingerprint():
+        # views and fields live in the database: bring the restored state to the current addon
+        print(f'psx_runbot_sim changed since snapshot {name} was taken: upgrading the addon')
+        run(odoo_cmd('-d', DB, '-u', 'psx_runbot_sim', '--stop-after-init', '--no-http',
+                     '--logfile', os.path.join(LOG, 'upgrade.log')), check=True)
+        if name == 'seed':
+            # the seed is made by init, not by prepare: keep the upgraded one
+            _snapshot(name)
+        else:
+            print(f'{name} was made by the old code: run ./psxsim prepare {name if name in PARTS else ""}'.rstrip() + ' to rebuild it')
+    print(f'reset to {name} in {time.time() - t0:.1f}s')
+    if running:
+        start(running, keep_token=True)
+
+
+INIT_SCRIPT = '''
+import json
+icp = env['ir.config_parameter'].sudo()
+icp.set_param('psx_sim.root', {root!r})
+icp.set_param('psx_sim.hook_url', 'http://127.0.0.1:{port}/runbot/hook')
+icp.set_param('psx_sim.http_port', '{port}')
+icp.set_param('web.base.url', 'http://localhost:{port}')
+icp.set_param('web.base.url.freeze', 'True')
+env['ir.cron'].search([('cron_name', 'ilike', 'Update Notification')]).write({{'active': False}})
+res = env['psx.sim.loader'].load({export!r}, client_short={client!r}, host_name={host!r}, leader_host_name={leader!r}, base_url='http://localhost:{port}')
+icp.set_param('psx_sim.client_project', 'psae-' + {client!r})
+env['psx.sim.seed']._create_repositories({client!r})
+env['psx.sim.seed']._create_users()
+env.cr.commit()   # the setup tool sends its empty POST after commit
+env['psx.sim.seed']._create_extra_clients(notify=False)
+delay = int(env['psx.sim']._param('psx_sim.process_delay'))
+env['runbot.project'].search([]).write({{'process_delay': delay}})
+env.cr.commit()
+print('LOADER', json.dumps(res))
+'''
+
+WAIT_SCRIPT = '''
+import time
+deadline = time.time() + {timeout}
+want = {want!r}
+while time.time() < deadline:
+    env.cr.rollback(); env.invalidate_all()
+    done = []
+    for project in want:
+        bundle = env['runbot.bundle'].search([('project_id.name', '=', project), ('name', '=', '19.0')], limit=1)
+        batch = bundle.last_done_batch
+        if batch and batch.state == 'done' and all(not s.build_id or s.build_id.global_state in ('done', 'running') for s in batch.slot_ids):
+            done.append(project)
+    if len(done) == len(want):
+        print('READY', done)
+        break
+    time.sleep(3)
+else:
+    print('TIMEOUT', done)
+'''
+
+
+def init(args):
+    write_conf()
+    if db_exists(DB):
+        if not args.force:
+            sys.exit(f'database {DB} exists: use --force to recreate it')
+        stop()
+        run(['dropdb', '--force', DB], check=True)
+    wipe_files()
+    os.makedirs(ROOT, exist_ok=True)
+    r = run(odoo_cmd('-d', DB, '-i', 'psx_runbot_sim', '--stop-after-init', '--logfile', os.path.join(LOG, 'install.log')))
+    if r.returncode:
+        sys.exit('install failed, see var/<db>/log/install.log')
+    export = os.path.abspath(args.export)
+    out = shell(INIT_SCRIPT.format(root=ROOT, port=PORT, export=export, client=args.client, host=HOST_NAME, leader=LEADER_HOST_NAME))
+    for line in out.splitlines():
+        if line.startswith('LOADER'):
+            import json
+            res = json.loads(line[len('LOADER '):])
+            print('export loaded:')
+            for s in res['summary']:
+                print('  -', s)
+            for s in res['refused']:
+                print('  ! refused:', s)
+    start()
+    # the setup tool's empty POST needs the web process: send it now for the extra clients
+    shell(SETUP_POST_SCRIPT)
+    print('waiting for the first base batches (19.0) to finish ...')
+    out = shell(WAIT_SCRIPT.format(timeout=600, want=['psae-internal', f'psae-{args.client}', 'psae-saltmarsh', 'psae-oldquay']))
+    print(out.strip().splitlines()[-1] if out.strip() else out)
+    # one project of the seed is decommissioned (repo transferred to the client), then the config baseline is stored
+    shell(FINISH_SCRIPT)
+    stop()
+    snapshot('seed')
+    if not args.no_prepare:
+        prepare(PARTS)
+    print('ready: ./psxsim run   (or ./psxsim start), then http://localhost:%s/sim/trainer' % PORT)
+
+
+SETUP_POST_SCRIPT = '''
+import time
+from odoo.addons.psx_runbot_sim.models.seed import EXTRA_CLIENTS
+time.sleep(5)
+for short, _title in EXTRA_CLIENTS:
+    env['psx.sim.scenario'].setup_tool('psae-' + short)
+env.cr.commit()
+'''
+
+FINISH_SCRIPT = '''
+from odoo.addons.psx_runbot_sim.models.seed import DECOMMISSIONED
+env['psx.sim.scenario'].decommission(DECOMMISSIONED)
+env['psx.sim.config'].store_baseline()
+env.cr.commit()
+print('FINISHED')
+'''
+
+PREPARE_SCRIPT = '''
+exec(open({script!r}).read())
+ok = prepare({part!r})
+print('PREPARED', {part!r}, ok)
+'''
+
+
+def prepare(parts):
+    """Build the prepared state of each training part from the seed: run its
+    preparation with the stock processes, wait until the engine is idle, snapshot."""
+    script = os.path.join(HERE, 'psx_runbot_sim', 'tools', 'scripts', 'prepare_parts.py')
+    unknown = [part for part in parts if part not in PARTS]
+    if unknown:
+        sys.exit(f'unknown part {", ".join(unknown)}: use one of {", ".join(PARTS)}')
+    with maintenance():
+        was_running = [n for n in PROCESSES if pid_of(n)]
+        stop()
+        for part in parts:
+            t0 = time.time()
+            _reset('seed')
+            start()
+            out = shell(PREPARE_SCRIPT.format(script=script, part=part), check=False)
+            lines = [l for l in out.splitlines() if l.strip()]
+            print('\n'.join('   ' + l for l in lines[-12:]))
+            if not any(l.startswith('PREPARED') and l.endswith('True') for l in lines):
+                print(f'!! {part}: preparation did not settle; snapshot saved anyway, check it')
+            stop()
+            _snapshot(part)
+            print(f'{part} prepared in {time.time() - t0:.0f}s')
+        _reset('seed')
+        if was_running:
+            start(was_running, keep_token=True)
+
+
+DRYRUN_SCRIPT = '''
+PART, OPTIONAL, LABEL, PORT = {part!r}, {optional!r}, {label!r}, {port!r}
+env['psx.sim.trainer'].set_speed(preset='demo')
+env.cr.commit()
+exec(open({script!r}).read())
+'''
+
+
+def dryrun(parts, passes='ABO'):
+    """Play the storyboard parts as the trainer does, at demo speed, with the scenario checks
+    (tools/scripts/dryrun.py). Passes: A = from the prepared state, without the optional steps;
+    B = right after A, without a reset (a part run twice in a row: steps that open a PR get
+    <branch>-2); O = from the prepared state, with the optional steps."""
+    script = os.path.join(HERE, 'psx_runbot_sim', 'tools', 'scripts', 'dryrun.py')
+    unknown = [part for part in parts if part not in PARTS]
+    if unknown:
+        sys.exit(f'unknown part {", ".join(unknown)}: use one of {", ".join(PARTS)}')
+    failed = 0
+    with maintenance():
+        was_running = [n for n in PROCESSES if pid_of(n)]
+        for part in parts:
+            for label in passes:
+                if label in 'AO':
+                    stop()
+                    _reset(part)
+                    start()
+                t0 = time.time()
+                out = shell(DRYRUN_SCRIPT.format(part=part, optional=label == 'O', label=f'{part}/{label}', port=PORT, script=script), check=False)
+                for line in out.splitlines():
+                    if line.startswith(('STEP', 'CHECK', 'PASS_TIME', 'INFO', 'SPEED')):
+                        print(line, flush=True)
+                        failed += line.startswith('CHECK FAIL') or (line.startswith('STEP') and ' ERROR ' in line)
+                print(f'{part}/{label} done in {time.time() - t0:.0f}s', flush=True)
+        stop()
+        if was_running:
+            start(was_running, keep_token=True)
+    print('DRY RUN: ALL CHECKS PASSED' if not failed else f'DRY RUN: {failed} FAILURE(S)')
+    return 1 if failed else 0
+
+
+GALLERY_DIR = os.path.join(VAR, 'gallery')
+GALLERY_TOOLS = os.path.join(VAR, 'gallery-tools')
+GALLERY_PARTS = ['part2', 'part3', 'part4', 'part5', 'part6', 'part7']  # gallery plan Part A (Part 1's pages are part2 step 14)
+GALLERY_COMBINED = 'gallery.html'  # every part in one file, for after the session
+GALLERY_ORG_ALIAS = ''  # the organisation (odoo-ps) is kept in the output (Ahmad, 2026-11-26); --org-alias renames it
+PLAYWRIGHT = 'playwright==1.65.2'
+GALLERY_SCRIPT = '''
+PART, OPTIONAL, LABEL, PORT = {part!r}, {optional!r}, {label!r}, {port!r}
+RAW, TOOLS_PYTHON, WORKER = {raw!r}, {tools_python!r}, {worker!r}
+ORG_FROM, ORG_TO, CHANNEL = 'odoo-ps', {org_to!r}, {channel!r}
+env['psx.sim.trainer'].set_speed(preset='demo')
+env.cr.commit()
+exec(open({script!r}).read())
+'''
+
+
+def gallery_tools():
+    """Playwright in its own venv (var/gallery-tools/venv, never in the Odoo venv), the browser it drives (the
+    installed Google Chrome, else Playwright's Chromium) and gitleaks (var/gallery-tools/bin, else on PATH)."""
+    venv = os.path.join(GALLERY_TOOLS, 'venv')
+    py = os.path.join(venv, 'bin', 'python')
+    if not os.path.exists(py) or subprocess.run([py, '-c', 'import playwright'], capture_output=True).returncode:
+        print(f'gallery: installing {PLAYWRIGHT} into {venv} (once)')
+        subprocess.run([sys.executable, '-m', 'venv', venv], check=True)
+        subprocess.run([py, '-m', 'pip', 'install', '-q', PLAYWRIGHT], check=True)
+    channel = 'chrome' if shutil.which('google-chrome') or shutil.which('google-chrome-stable') else ''
+    if not channel:
+        subprocess.run([py, '-m', 'playwright', 'install', 'chromium'], check=True)
+    gitleaks = os.path.join(GALLERY_TOOLS, 'bin', 'gitleaks')
+    gitleaks = gitleaks if os.path.exists(gitleaks) else shutil.which('gitleaks')
+    return py, channel, gitleaks
+
+
+def gallery(parts=None, optional=False, build_only=False, org_alias=GALLERY_ORG_ALIAS, combined=False):
+    """Static HTML gallery (gallery plan Part A): for each part, restore its prepared state, play its storyboard
+    with the dry run's steps and checks while the capture hook saves the pages (tools/scripts/gallery.py), then
+    assemble var/gallery/<part>.html (tools/gallery_build.py) and run the checks on it (name check, secret scan,
+    link check, text style). Without parts: every part, then the combined file var/gallery/gallery.html. With
+    parts: those parts only; --combined also rebuilds the combined file from the last capture of every part."""
+    if not parts:
+        parts, combined = list(GALLERY_PARTS), True
+    unknown = [part for part in parts if part not in GALLERY_PARTS]
+    if unknown:
+        sys.exit(f'no gallery for {", ".join(unknown)}: use {", ".join(GALLERY_PARTS)}')
+    parts = [part for part in GALLERY_PARTS if part in parts]  # session order
+    py, channel, gitleaks = gallery_tools()
+    raw_root = os.path.join(GALLERY_DIR, 'raw')
+    builder = os.path.join(HERE, 'psx_runbot_sim', 'tools', 'gallery_build.py')
+    failed = 0
+    if not build_only:
+        script = os.path.join(HERE, 'psx_runbot_sim', 'tools', 'scripts', 'gallery.py')
+        worker = os.path.join(HERE, 'psx_runbot_sim', 'tools', 'gallery_capture.py')
+        with maintenance():
+            was_running = [n for n in PROCESSES if pid_of(n)]
+            for part in parts:
+                raw = os.path.join(raw_root, part)
+                shutil.rmtree(raw, ignore_errors=True)
+                stop()
+                _reset(part)
+                start()
+                t0 = time.time()
+                out = shell(GALLERY_SCRIPT.format(part=part, optional=optional, label=f'{part}/G', port=PORT, raw=raw, tools_python=py,
+                                                  worker=worker, org_to=org_alias, channel=channel, script=script), check=False)
+                for line in out.splitlines():
+                    if line.startswith(('STEP', 'CHECK', 'PASS_TIME', 'INFO', 'GALLERY')):
+                        print(line, flush=True)
+                        failed += line.startswith('CHECK FAIL') or (line.startswith('STEP') and ' ERROR ' in line)
+                if not os.path.exists(os.path.join(raw, 'manifest.json')):
+                    print(f'CHECK FAIL {part}: the capture did not finish (no manifest), {part}.html not built', flush=True)
+                    failed += 1
+                    continue
+                print(f'{part} captured in {time.time() - t0:.0f}s', flush=True)
+            stop()
+            # leave the simulator in the prepared state of the first part played, not in the gallery run's state
+            _reset(parts[0])
+            if was_running:
+                start(was_running, keep_token=True)
+    parts = [part for part in parts if os.path.exists(os.path.join(raw_root, part, 'manifest.json'))]
+    if combined:
+        missing = [part for part in GALLERY_PARTS if not os.path.exists(os.path.join(raw_root, part, 'manifest.json'))]
+        if missing:
+            print(f'CHECK FAIL combined file not built: no capture for {", ".join(missing)} (run ./psxsim gallery {" ".join(missing)})')
+            failed += 1
+            combined = False
+    files = [f'{part}.html' for part in parts] + ([GALLERY_COMBINED] if combined else [])
+    for name in files:
+        old = os.path.join(GALLERY_DIR, name)
+        if os.path.exists(old):
+            os.makedirs(os.path.join(GALLERY_DIR, 'previous'), exist_ok=True)
+            shutil.copy(old, os.path.join(GALLERY_DIR, 'previous', name))
+    leaks = ['--gitleaks', gitleaks] if gitleaks else []
+    rc = 0
+    if parts:
+        rc |= subprocess.run([sys.executable, builder, 'build', '--raw', raw_root, '--out', GALLERY_DIR, *parts]).returncode
+        rc |= subprocess.run([sys.executable, builder, 'check', '--raw', raw_root, '--out', GALLERY_DIR, *parts] + leaks).returncode
+    if combined:
+        rc |= subprocess.run([sys.executable, builder, 'build', '--combined', '--no-parts', '--raw', raw_root, '--out', GALLERY_DIR,
+                              *GALLERY_PARTS]).returncode
+        rc |= subprocess.run([sys.executable, builder, 'check', '--combined', '--no-parts', '--raw', raw_root, '--out', GALLERY_DIR,
+                              *GALLERY_PARTS] + leaks).returncode
+    if not gitleaks:
+        print('SECRET SCAN: gitleaks not found (var/gallery-tools/bin/gitleaks or PATH): regex scan only')
+    for name in files:
+        prev = os.path.join(GALLERY_DIR, 'previous', name)
+        if os.path.exists(prev):
+            subprocess.run([sys.executable, builder, 'compare', prev, os.path.join(GALLERY_DIR, name)])
+    print('GALLERY: ALL CHECKS PASSED' if not (failed or rc) else f'GALLERY: {failed} CAPTURE OR SCENARIO FAILURE(S), build/check exit {rc}')
+    return 1 if (failed or rc) else 0
+
+
+def config_cmd(code):
+    """Run a psx.sim.config call in the shell and print its output."""
+    write_conf()
+    out = shell('import json\ncfg = env["psx.sim.config"]\n' + code)
+    sys.stdout.write(out)
+
+
+def print_rows_code(expr):
+    return (f'rows = {expr}\n'
+            'print("No difference." if not rows else "")\n'
+            'for r in rows:\n'
+            '    print(f"{r[\'change\'].upper():8} {r[\'model\']}: {r[\'record\']}")\n'
+            '    for f, (a, b) in r["fields"].items():\n'
+            '        print(f"           {f}: {json.dumps(a)[:200]} -> {json.dumps(b)[:200]}")\n')
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest='cmd', required=True)
+    pi = sub.add_parser('init')
+    pi.add_argument('--export', default=os.path.join(HERE, 'psxrunbot_config.json'))
+    pi.add_argument('--client', default='dunewave')
+    pi.add_argument('--force', action='store_true')
+    pi.add_argument('--no-prepare', action='store_true', help='skip the prepared states of the training parts')
+    pdr = sub.add_parser('dryrun')
+    pdr.add_argument('parts', nargs='*', default=DEMO_PARTS)
+    pdr.add_argument('--passes', default='ABO', help='A: from the prepared state; B: again right after A; O: with the optional steps')
+    pga = sub.add_parser('gallery')
+    pga.add_argument('parts', nargs='*', help='default: every part and the combined file')
+    pga.add_argument('--optional', action='store_true', help='also play and show the optional steps')
+    pga.add_argument('--combined', action='store_true', help=f'with parts: also rebuild {GALLERY_COMBINED} from the last capture of every part')
+    pga.add_argument('--build-only', action='store_true', help='assemble and check from the last capture, without playing the parts')
+    pga.add_argument('--org-alias', default=GALLERY_ORG_ALIAS, help='name shown for the odoo-ps organisation (default: kept)')
+    pp = sub.add_parser('prepare')
+    pp.add_argument('parts', nargs='*', default=PARTS)
+    pg = sub.add_parser('goto')
+    pg.add_argument('name')
+    sub.add_parser('storyboard')
+    sub.add_parser('drift')
+    pd = sub.add_parser('diff')
+    pd.add_argument('export')
+    pld = sub.add_parser('load')
+    pld.add_argument('export')
+    pw = sub.add_parser('whatif')
+    pw.add_argument('--project', required=True)
+    pw.add_argument('--bundle', default='new_dev')
+    pw.add_argument('--draft', action='store_true')
+    pw.add_argument('--modules')
+    pw.add_argument('--mode', choices=['default', 'light', 'force', 'disabled'])
+    prf = sub.add_parser('refs')
+    prf.add_argument('repo')
+    for name in ('start', 'stop', 'restart', 'status', 'shell', 'run'):
+        sub.add_parser(name)
+    ps = sub.add_parser('snapshot')
+    ps.add_argument('name', nargs='?', default='seed')
+    pr = sub.add_parser('reset')
+    pr.add_argument('name', nargs='?', default='seed')
+    pe = sub.add_parser('exec')
+    pe.add_argument('file')
+    pt = sub.add_parser('test')
+    pt.add_argument('--unit', action='store_true', help='only the unit tests (no end-to-end run)')
+    pl = sub.add_parser('logs')
+    pl.add_argument('name', nargs='?', default='web')
+    args = p.parse_args()
+    if args.cmd == 'init':
+        init(args)
+    elif args.cmd == 'start':
+        start()
+    elif args.cmd == 'run':
+        run_foreground()
+    elif args.cmd == 'stop':
+        stop()
+    elif args.cmd == 'restart':
+        stop()
+        start()
+    elif args.cmd == 'status':
+        status()
+    elif args.cmd == 'snapshot':
+        snapshot(args.name)
+    elif args.cmd in ('reset', 'goto'):
+        reset(args.name)
+    elif args.cmd == 'prepare':
+        prepare(args.parts)
+    elif args.cmd == 'dryrun':
+        sys.exit(dryrun(args.parts, args.passes))
+    elif args.cmd == 'gallery':
+        sys.exit(gallery(args.parts, args.optional, args.build_only, args.org_alias, args.combined))
+    elif args.cmd == 'storyboard':
+        sys.path.insert(0, os.path.join(HERE, 'psx_runbot_sim', 'models'))
+        import storyboard
+        print(storyboard.as_markdown())
+    elif args.cmd == 'drift':
+        config_cmd(print_rows_code('cfg.drift()'))
+    elif args.cmd == 'diff':
+        config_cmd(print_rows_code(f'cfg.diff_export({os.path.abspath(args.export)!r})'))
+    elif args.cmd == 'load':
+        config_cmd(f'res = env["psx.sim.loader"].load({os.path.abspath(args.export)!r}, client_short=(env["ir.config_parameter"].get_param("psx_sim.client_project") or "psae-dunewave").removeprefix("psae-"))\n'
+                   'delay = int(env["psx.sim"]._param("psx_sim.process_delay"))\n'
+                   'env["runbot.project"].search([]).write({"process_delay": delay})\n'
+                   'cfg.store_baseline(); env.cr.commit()\n'
+                   'print("\\n".join("  - " + s for s in res["summary"])); print("\\n".join("  ! refused: " + s for s in res["refused"]))\n')
+    elif args.cmd == 'whatif':
+        config_cmd(f'res = cfg.whatif({args.project!r}, bundle={args.bundle!r}, draft={args.draft!r}, modules={args.modules!r}, trigger_mode={args.mode!r})\n'
+                   'print(f"bundle {res[\'bundle\']} (base {res[\'base\']})\\nSLOTS")\n'
+                   'for s in res["slots"]:\n'
+                   '    print(f"  {s[\'trigger\']:34} {\'starts  \' if s[\'starts\'] else \'no build\'} config {s[\'config\']:12} contexts: {\', \'.join(s[\'contexts\']) or \'-\'}")\n'
+                   'print("COMMITS")\n'
+                   'for c in res["commits"]:\n'
+                   '    print(f"  {c[\'repo\']:16} {c[\'sha\']}  {c[\'match_type\']:11} {c[\'subject\']}")\n'
+                   'print("BATCH LOG")\n'
+                   'for w in res["warnings"]:\n'
+                   '    print("  " + w)\n')
+    elif args.cmd == 'refs':
+        config_cmd(f'res = cfg.fetch_preview({args.repo!r})\n'
+                   'print("REFSPECS"); print("\\n".join("  " + r for r in res["refspecs"]))\n'
+                   'print("FETCHED"); print("\\n".join("  " + r for r in res["refs"]) or "  none")\n'
+                   'print("NOT FETCHED"); print("\\n".join("  " + r for r in res["skipped"]) or "  none")\n')
+    elif args.cmd == 'shell':
+        write_conf()
+        os.execvpe(odoo_cmd('shell', '-d', DB, '--no-http')[0], odoo_cmd('shell', '-d', DB, '--no-http'), env())
+    elif args.cmd == 'exec':
+        with open(args.file) as f:
+            sys.stdout.write(shell(f.read()))
+    elif args.cmd == 'test':
+        sys.exit(run_tests(unit_only=args.unit))
+    elif args.cmd == 'logs':
+        os.execvp('tail', ['tail', '-n', '200', '-f', os.path.join(LOG, f'{args.name}.log')])
+
+
+if __name__ == '__main__':
+    main()

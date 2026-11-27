@@ -1,0 +1,173 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <template id="sim_layout" name="Simulated Git host layout">
+        <t t-call="web.frontend_layout">
+            <t t-set="no_header" t-value="True"/>
+            <t t-set="no_footer" t-value="True"/>
+            <!-- Odoo's frontend-to-backend corner icon is not part of GitHub -->
+            <style>.o_frontend_to_backend_nav { display: none !important; }</style>
+            <div class="container-fluid py-3" style="max-width: 1100px;">
+                <t t-set="psx_screenshot" t-value="request.env['psx.sim.trainer'].sudo().screenshot_mode()"/>
+                <div class="d-flex align-items-center mb-3 pb-2 border-bottom">
+                    <span t-if="not psx_screenshot" class="badge text-bg-dark me-2">SIMULATED GIT HOST</span>
+                    <a href="/sim/github" class="me-3">Repositories</a>
+                    <t t-if="not psx_screenshot">
+                        <a href="/runbot" class="me-3">runbot</a>
+                        <a href="/sim/trainer" class="me-3">Trainer console</a>
+                        <span class="ms-auto text-muted small">psx_runbot_sim: local only, nothing is sent to GitHub</span>
+                    </t>
+                </div>
+                <t t-out="0"/>
+            </div>
+        </t>
+    </template>
+
+    <template id="sim_repos" name="Simulated repositories">
+        <t t-call="psx_runbot_sim.sim_layout">
+            <h3>Repositories</h3>
+            <table class="table table-sm">
+                <thead><tr><th>Repository</th><th>Default branch</th><th>Webhooks</th><th>Open PRs</th></tr></thead>
+                <tr t-foreach="repos" t-as="repo">
+                    <td><a t-attf-href="/sim/github/{{repo.full_name}}"><t t-out="repo.full_name"/></a></td>
+                    <td><code t-out="repo.default_branch"/></td>
+                    <td t-out="dict(repo._fields['hook_events'].selection)[repo.hook_events]"/>
+                    <td t-out="len(repo.pr_ids.filtered(lambda p: p.state == 'open'))"/>
+                </tr>
+            </table>
+        </t>
+    </template>
+
+    <template id="sim_repo" name="Simulated repository">
+        <t t-call="psx_runbot_sim.sim_layout">
+            <h3><t t-out="repo.full_name"/></h3>
+            <p class="text-muted">Webhooks sent to runbot: <t t-out="dict(repo._fields['hook_events'].selection)[repo.hook_events]"/></p>
+            <div class="row">
+                <div class="col-md-4">
+                    <h5>Branches</h5>
+                    <ul class="list-unstyled">
+                        <li t-foreach="branches" t-as="b">
+                            <a t-attf-href="/sim/github/{{repo.full_name}}/tree/{{b[0]}}" t-attf-class="{{'fw-bold' if b[0] == branch else ''}}"><t t-out="b[0]"/></a>
+                            <code class="small text-muted" t-out="b[1][:10]"/>
+                        </li>
+                    </ul>
+                    <h5 class="mt-3">Pull requests</h5>
+                    <ul class="list-unstyled">
+                        <li t-foreach="prs" t-as="pr">
+                            <span t-attf-class="badge {{'text-bg-success' if pr.state == 'open' and not pr.draft else 'text-bg-secondary' if pr.draft else 'text-bg-primary' if pr.merged else 'text-bg-danger'}}"
+                                  t-out="'Draft' if pr.draft and pr.state == 'open' else 'Merged' if pr.merged else pr.state.title()"/>
+                            <a t-attf-href="/sim/github/{{repo.full_name}}/pull/{{pr.number}}">#<t t-out="pr.number"/> <t t-out="pr.title"/></a>
+                        </li>
+                    </ul>
+                </div>
+                <div class="col-md-8">
+                    <h5>Commits on <code t-out="branch"/></h5>
+                    <table class="table table-sm small">
+                        <tr t-foreach="commits" t-as="c">
+                            <td><a t-attf-href="/sim/github/{{repo.full_name}}/commit/{{c['sha']}}"><code t-out="c['sha'][:10]"/></a></td>
+                            <td t-out="c['subject']"/>
+                            <td class="text-muted" t-out="c['author']"/>
+                            <td class="text-muted" t-out="c['date'][:16]"/>
+                        </tr>
+                    </table>
+                    <h5>Webhook deliveries</h5>
+                    <t t-call="psx_runbot_sim.sim_events"/>
+                </div>
+            </div>
+        </t>
+    </template>
+
+    <template id="sim_events" name="Webhook deliveries">
+        <table class="table table-sm small">
+            <tr t-foreach="events" t-as="e">
+                <td class="text-nowrap" t-out="e.create_date.strftime('%Y-%m-%d %H:%M:%S')"/>
+                <td><span t-attf-class="badge {{'text-bg-success' if e.state == 'delivered' else 'text-bg-danger' if e.state == 'failed' else 'text-bg-warning' if e.state == 'not_sent' else 'text-bg-secondary'}}" t-out="e.state"/></td>
+                <td t-out="e.summary"/>
+                <td class="text-muted" t-out="e.response_code or ''"/>
+            </tr>
+        </table>
+    </template>
+
+    <template id="sim_pull" name="Simulated pull request">
+        <t t-call="psx_runbot_sim.sim_layout">
+            <div class="d-flex align-items-start">
+                <div>
+                    <h3 class="mb-1"><t t-out="pr.title"/> <span class="text-muted">#<t t-out="pr.number"/></span></h3>
+                    <p>
+                        <span t-attf-class="badge {{'text-bg-secondary' if pr.draft and pr.state == 'open' else 'text-bg-success' if pr.state == 'open' else 'text-bg-primary' if pr.merged else 'text-bg-danger'}}"
+                              t-out="'Draft' if pr.draft and pr.state == 'open' else 'Open' if pr.state == 'open' else 'Merged' if pr.merged else 'Closed'"/>
+                        <b t-out="pr.author"/> wants to merge into <code t-out="pr.base_branch"/> from <code t-out="pr.head_branch"/>
+                        <span class="text-muted"> - <a t-attf-href="/sim/github/{{repo.full_name}}" t-out="repo.full_name"/></span>
+                    </p>
+                </div>
+            </div>
+            <div class="row">
+                <div class="col-md-8">
+                    <div class="card mb-3">
+                        <div t-attf-class="card-header {{'bg-success-subtle' if overall == 'success' else 'bg-danger-subtle' if overall == 'failure' else 'bg-warning-subtle'}}">
+                            <b t-if="overall == 'success'">All checks have passed</b>
+                            <b t-elif="overall == 'failure'">Some checks were not successful</b>
+                            <b t-elif="not statuses">No checks reported yet</b>
+                            <b t-else="">Some checks haven't completed yet</b>
+                            <span class="text-muted small ms-2">on <code t-out="(pr.head_sha or '')[:10]"/></span>
+                        </div>
+                        <ul class="list-group list-group-flush">
+                            <li class="list-group-item d-flex align-items-center" t-foreach="statuses" t-as="s">
+                                <i t-attf-class="fa fa-fw me-2 {{'fa-check text-success' if s.state == 'success' else 'fa-times text-danger' if s.state in ('error', 'failure') else 'fa-circle text-warning'}}"/>
+                                <b class="me-2" t-out="s.context"/>
+                                <span class="text-muted small" t-out="s.description"/>
+                                <a class="ms-auto small" t-if="s.target_url" t-att-href="s.target_url" target="_blank">Details</a>
+                            </li>
+                        </ul>
+                    </div>
+                    <h5>Commits</h5>
+                    <table class="table table-sm small">
+                        <tr t-foreach="commits" t-as="c">
+                            <td><a t-attf-href="/sim/github/{{repo.full_name}}/commit/{{c['sha']}}"><code t-out="c['sha'][:10]"/></a></td>
+                            <td t-out="c['subject']"/>
+                            <td class="text-muted" t-out="c['author']"/>
+                            <td class="text-muted" t-out="c['date'][:16]"/>
+                        </tr>
+                    </table>
+                    <t t-if="comments">
+                        <h5>Comments</h5>
+                        <div class="card mb-2" t-foreach="comments" t-as="cm"><div class="card-body small" t-out="cm.body"/></div>
+                    </t>
+                </div>
+                <div class="col-md-4">
+                    <h6>Developer actions</h6>
+                    <t t-if="pr.state == 'open'">
+                        <form t-if="pr.draft" method="post" t-attf-action="/sim/github/{{repo.full_name}}/pull/{{pr.number}}/ready" class="mb-1">
+                            <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
+                            <button class="btn btn-sm btn-primary w-100">Ready for review</button>
+                        </form>
+                        <form t-else="" method="post" t-attf-action="/sim/github/{{repo.full_name}}/pull/{{pr.number}}/draft" class="mb-1">
+                            <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
+                            <button class="btn btn-sm btn-outline-secondary w-100">Convert to draft</button>
+                        </form>
+                        <form method="post" t-attf-action="/sim/github/{{repo.full_name}}/pull/{{pr.number}}/merge" class="mb-1">
+                            <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
+                            <button class="btn btn-sm btn-success w-100">Merge pull request</button>
+                        </form>
+                        <form method="post" t-attf-action="/sim/github/{{repo.full_name}}/pull/{{pr.number}}/close" class="mb-3">
+                            <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
+                            <button class="btn btn-sm btn-outline-danger w-100">Close pull request</button>
+                        </form>
+                    </t>
+                    <form t-elif="not pr.merged" method="post" t-attf-action="/sim/github/{{repo.full_name}}/pull/{{pr.number}}/reopen" class="mb-3">
+                        <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
+                        <button class="btn btn-sm btn-outline-success w-100">Reopen pull request</button>
+                    </form>
+                    <h6>Webhook deliveries</h6>
+                    <t t-call="psx_runbot_sim.sim_events"/>
+                </div>
+            </div>
+        </t>
+    </template>
+
+    <template id="sim_commit" name="Simulated commit">
+        <t t-call="psx_runbot_sim.sim_layout">
+            <h4><a t-attf-href="/sim/github/{{repo.full_name}}" t-out="repo.full_name"/> <code t-out="sha[:10]"/></h4>
+            <pre class="small border p-2 bg-light" t-out="show"/>
+        </t>
+    </template>
+</odoo>

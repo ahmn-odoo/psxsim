@@ -1,0 +1,173 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <template id="trainer_layout" name="Trainer console layout">
+        <t t-call="web.frontend_layout">
+            <t t-set="no_header" t-value="True"/>
+            <t t-set="no_footer" t-value="True"/>
+            <t t-set="title">psxrunbot simulator: trainer console</t>
+            <t t-out="0"/>
+        </t>
+    </template>
+
+    <!-- a demo user (dev, lead) opened the console: only the way back -->
+    <template id="trainer_switch_only" name="Trainer console: switch user">
+        <t t-call="psx_runbot_sim.trainer_layout">
+            <div class="container py-5" style="max-width: 640px;">
+                <h3>psxrunbot simulator</h3>
+                <p>You are logged in as <b t-out="request.env.user.name"/>. The trainer console is for the admin user.</p>
+                <div class="d-flex flex-wrap gap-2">
+                    <a t-foreach="users" t-as="u" t-attf-href="/sim/as/{{u['login']}}?redirect={{'/sim/trainer' if u['login'] == 'admin' else runbot_home}}"
+                       t-attf-class="btn {{'btn-primary' if u['login'] == 'admin' else 'btn-outline-secondary'}}">
+                        <t t-if="u['login'] == 'admin'">Back to the console as admin</t>
+                        <t t-else="">runbot as <t t-out="u['login']"/> (<t t-out="u['level']"/>)</t>
+                    </a>
+                </div>
+            </div>
+        </t>
+    </template>
+
+    <template id="trainer_console" name="Trainer console">
+        <t t-call="psx_runbot_sim.trainer_layout">
+            <style>
+                .psx-console { font-size: 0.92rem; }
+                .psx-bar { position: sticky; top: 0; z-index: 20; }
+                .psx-side { position: sticky; top: 64px; max-height: calc(100vh - 80px); overflow-y: auto; }
+                .psx-step.done { opacity: 0.72; }
+                .psx-note p { margin: 0; }
+                .psx-note .psx-note-sec + .psx-note-sec { margin-top: 0.6rem; }
+                .psx-note ul, .psx-note ol { margin: 0.15rem 0 0; padding-left: 1.4rem; }
+                .psx-note li + li { margin-top: 0.15rem; }
+                .psx-note code { font-size: 0.86em; }
+                .psx-note-h { font-size: 0.75rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--bs-emphasis-color); }
+                .psx-note-key { border-left: 3px solid var(--bs-primary); background: var(--bs-primary-bg-subtle); color: var(--bs-emphasis-color); padding: 0.3rem 0.6rem; border-radius: 0 0.25rem 0.25rem 0; }
+                .psx-stage { border-left: 4px solid var(--bs-border-color); padding: 0.35rem 0.6rem; margin-bottom: 0.4rem; }
+                .psx-stage.done { border-left-color: var(--bs-success); }
+                .psx-stage.active { border-left-color: var(--bs-primary); }
+                .psx-stage.held { border-left-color: var(--bs-warning); background: var(--bs-warning-bg-subtle); }
+                .psx-stage.failed { border-left-color: var(--bs-danger); }
+                .psx-stage .rows { font-size: 0.82rem; }
+                .psx-toast { position: fixed; right: 1rem; bottom: 1rem; z-index: 50; max-width: 460px; }
+                .o_frontend_to_backend_nav { display: none !important; }
+                .psx-overlay { position: fixed; inset: 0; background: rgba(255,255,255,0.85); z-index: 100; display: none; align-items: center; justify-content: center; }
+            </style>
+            <div class="psx-console" id="psx_console">
+                <div class="psx-bar bg-body-tertiary border-bottom py-2 px-3 d-flex flex-wrap align-items-center gap-2">
+                    <b class="me-2">Trainer console</b>
+                    <div class="btn-group btn-group-sm" role="group" aria-label="Step mode">
+                        <button class="btn btn-outline-secondary" id="psx_step_mode" title="Hold the engine between stages">Step mode: off</button>
+                        <button class="btn btn-warning" id="psx_next_stage" title="Let the next held stage happen">Next stage ▶</button>
+                    </div>
+                    <div class="btn-group btn-group-sm" role="group" aria-label="Speed">
+                        <button class="btn btn-outline-secondary" data-speed="demo" title="Process delay 10 s, statuses after 3 s">Demo speed</button>
+                        <button class="btn btn-outline-secondary" data-speed="psxrunbot" title="Process delay 60 s, statuses after 120 s">psxrunbot delays</button>
+                    </div>
+                    <button class="btn btn-sm btn-outline-secondary" id="psx_pause">Pause builder</button>
+                    <span class="ms-auto d-flex align-items-center gap-2">
+                        <span class="text-muted small">Open runbot as</span>
+                        <a t-foreach="users" t-as="u" t-attf-href="/sim/as/{{u['login']}}?redirect={{runbot_home}}" target="_blank"
+                           class="btn btn-sm btn-outline-primary" t-att-title="u['name']"><t t-out="u['login']"/></a>
+                        <a class="btn btn-sm btn-outline-secondary" href="/sim/github" target="_blank">GitHub</a>
+                        <button class="btn btn-sm btn-outline-secondary" id="psx_screenshot" title="Hide simulator hints on runbot and GitHub pages">Screenshot mode: off</button>
+                        <button class="btn btn-sm btn-outline-danger" data-goto="seed" data-confirm="Reset to the empty starting state?">Reset</button>
+                    </span>
+                </div>
+                <div class="container-fluid py-3">
+                    <div class="row">
+                        <div class="col-lg-7">
+                            <ul class="nav nav-pills mb-3" id="psx_parts"/>
+                            <div id="psx_part"/>
+                            <details class="mt-4 border rounded p-3" id="psx_tools">
+                                <summary class="fw-bold">Tools: free push, engine, snapshots, config testing</summary>
+                                <div class="row mt-3">
+                                    <div class="col-md-6">
+                                        <h6>Developer push</h6>
+                                        <form id="psx_push_form" class="vstack gap-2">
+                                            <select class="form-select form-select-sm" name="repo" aria-label="Repository">
+                                                <option t-foreach="repos" t-as="r" t-att-value="r.full_name" t-out="r.full_name"
+                                                        t-att-selected="'selected' if r.name == 'psae-dunewave' else None"/>
+                                            </select>
+                                            <input class="form-control form-control-sm" name="branch" value="19.0-my-topic" aria-label="Branch"/>
+                                            <input class="form-control form-control-sm" name="base" value="19.0" aria-label="Base branch"/>
+                                            <select class="form-select form-select-sm" name="kind" aria-label="Change">
+                                                <option t-foreach="changes" t-as="c" t-att-value="c[0]" t-out="c[1]"/>
+                                            </select>
+                                            <div>
+                                                <label class="me-3"><input type="checkbox" name="open_pr" checked="checked"/> open a PR</label>
+                                                <label><input type="checkbox" name="draft"/> draft</label>
+                                            </div>
+                                            <button class="btn btn-sm btn-primary align-self-start">Push</button>
+                                        </form>
+                                        <h6 class="mt-4">Engine</h6>
+                                        <div class="d-flex flex-wrap gap-2">
+                                            <button class="btn btn-sm btn-outline-secondary" data-call="do_request_fetch">Request fetch</button>
+                                            <button class="btn btn-sm btn-outline-secondary" data-call="do_force_base">New batch on client 19.0</button>
+                                            <button class="btn btn-sm btn-outline-secondary" data-call="do_parse_logs">Parse build logs</button>
+                                            <button class="btn btn-sm btn-outline-secondary" data-call="do_skip_clock">Skip clock</button>
+                                            <button class="btn btn-sm btn-outline-secondary" data-call="do_odoo_breaks">odoo/odoo breaks a test</button>
+                                            <button class="btn btn-sm btn-outline-secondary" data-call="do_odoo_fix">odoo/odoo reverts</button>
+                                            <button class="btn btn-sm btn-outline-secondary" data-call="do_rebase_push" title="The PR in focus: git rebase on the head of its base branch, force push, &quot;synchronize&quot;">Rebase and push (PR in focus)</button>
+                                            <button class="btn btn-sm btn-outline-secondary" data-call="do_autorebase" title="Config experiments: the bundle Actions entry, on the PR in focus">Simulated autorebase (PR in focus)</button>
+                                        </div>
+                                        <div class="mt-2 small">Hold a single stage:
+                                            <span id="psx_holds"/>
+                                        </div>
+                                        <form id="psx_speed_form" class="row g-1 mt-2 align-items-end">
+                                            <div class="col"><label class="small">step (s)<input class="form-control form-control-sm" name="step_seconds"/></label></div>
+                                            <div class="col"><label class="small">process delay<input class="form-control form-control-sm" name="process_delay"/></label></div>
+                                            <div class="col"><label class="small">status delay<input class="form-control form-control-sm" name="status_delay"/></label></div>
+                                            <div class="col"><label class="small">slots<input class="form-control form-control-sm" name="slots"/></label></div>
+                                            <div class="col-auto"><button class="btn btn-sm btn-outline-primary">Apply</button></div>
+                                        </form>
+                                        <h6 class="mt-4">Snapshots</h6>
+                                        <div id="psx_snapshots" class="d-flex flex-wrap gap-2 mb-2"/>
+                                        <form id="psx_snapshot_form" class="d-flex gap-2">
+                                            <input class="form-control form-control-sm" name="name" placeholder="name" aria-label="Snapshot name" style="max-width: 200px;"/>
+                                            <button class="btn btn-sm btn-outline-secondary">Save the current state</button>
+                                        </form>
+                                    </div>
+                                    <div class="col-md-6">
+                                        <h6>What would happen?</h6>
+                                        <form id="psx_whatif_form" class="vstack gap-2">
+                                            <select class="form-select form-select-sm" name="project" aria-label="Project">
+                                                <option t-foreach="projects" t-as="p" t-att-value="p" t-out="p" t-att-selected="'selected' if p == 'psae-dunewave' else None"/>
+                                            </select>
+                                            <select class="form-select form-select-sm" name="bundle" aria-label="Bundle">
+                                                <option value="new_dev">a new dev PR (19.0-...)</option>
+                                                <option value="base">the 19.0 base bundle</option>
+                                            </select>
+                                            <label><input type="checkbox" name="draft"/> draft PR</label>
+                                            <input class="form-control form-control-sm" name="modules" placeholder="bundle modules (optional)" aria-label="Bundle modules"/>
+                                            <button class="btn btn-sm btn-outline-primary align-self-start">Prepare a batch and roll back</button>
+                                        </form>
+                                        <h6 class="mt-4">Config</h6>
+                                        <div class="d-flex flex-wrap gap-2 align-items-center">
+                                            <button class="btn btn-sm btn-outline-secondary" id="psx_drift">Local changes since the export was loaded</button>
+                                            <select class="form-select form-select-sm w-auto" id="psx_refs_repo" aria-label="Repo">
+                                                <option t-foreach="runbot_repos" t-as="r" t-att-value="r" t-out="r"/>
+                                            </select>
+                                            <button class="btn btn-sm btn-outline-secondary" id="psx_refs">Refs this repo fetches</button>
+                                        </div>
+                                        <pre id="psx_config_out" class="small border rounded p-2 mt-2 bg-body-tertiary" style="max-height: 420px; overflow: auto; display: none;"/>
+                                    </div>
+                                </div>
+                            </details>
+                        </div>
+                        <div class="col-lg-5">
+                            <div class="psx-side">
+                                <div id="psx_timeline"/>
+                                <h6 class="mt-3">Open pull requests</h6>
+                                <div id="psx_prs"/>
+                                <h6 class="mt-3">Engine</h6>
+                                <div id="psx_engine" class="small"/>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+                <div class="psx-toast" id="psx_toast" role="status" aria-live="polite"/>
+                <div class="psx-overlay" id="psx_overlay"><div class="text-center"><div class="spinner-border mb-3" role="status"/><div id="psx_overlay_text">Restoring…</div></div></div>
+            </div>
+            <!-- versioned: Odoo serves static files with a one-week browser cache -->
+            <script type="text/javascript" t-attf-src="/psx_runbot_sim/static/src/js/trainer.js?v={{js_version}}"/>
+        </t>
+    </template>
+</odoo>
